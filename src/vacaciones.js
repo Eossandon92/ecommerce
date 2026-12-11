@@ -153,18 +153,18 @@ export async function obtenerVacaciones({ consulta, condominio, headless = true,
 
     const revisados = new Set();
     for (const comunidad of ordenBusqueda) {
-      if (revisados.has(comunidad.slug)) continue;
+      if (revisados.has(comunidad.id)) continue;
       console.error(`Vacaciones: revisando "${comunidad.nombre}"...`);
       let lista;
       try {
-        await entrarAComunidad(page, comunidad.slug);
+        await entrarAComunidad(page, comunidad);
         await page.goto(`${BASE_URL}/${comunidad.slug}/remuneraciones/index`);
         lista = await cargarListaTrabajadores(page, comunidad.slug);
       } catch (err) {
         console.warn(`Aviso: no se pudo revisar "${comunidad.nombre}": ${err.message.split('\n')[0]}`);
         continue;
       }
-      revisados.add(comunidad.slug);
+      revisados.add(comunidad.id);
 
       const coincidencias = buscarTrabajador(lista.trabajadores, consulta);
       if (coincidencias.length > 1) {

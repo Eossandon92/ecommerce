@@ -28,7 +28,7 @@ async function enCondominio(condominio, consulta) {
     if (!comunidad) {
       throw new Error(`No encontré el condominio "${condominio}".`);
     }
-    await entrarAComunidad(page, comunidad.slug);
+    await entrarAComunidad(page, comunidad);
     const url = (ruta) => `${BASE_URL}/${comunidad.slug}/${ruta}`;
     const resultado = await consulta({ page, url, slug: comunidad.slug });
     return { comunidad: comunidad.nombre, ...resultado };

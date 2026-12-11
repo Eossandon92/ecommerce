@@ -123,7 +123,7 @@ export async function obtenerGastoComun({ condominio, unidad, mes, anio, headles
       throw new Error(`No encontré el condominio "${condominio}". Disponibles: ${comunidades.map((c) => c.nombre).join(', ')}.`);
     }
 
-    await entrarAComunidad(page, comunidad.slug);
+    await entrarAComunidad(page, comunidad);
     const opciones = await leerUnidades(page, comunidad.slug);
     const elegida = encontrarUnidad(opciones, unidad);
 

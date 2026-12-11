@@ -111,40 +111,42 @@ export async function iniciarSesion(page) {
 
 // La entidad administradora (no un condominio real, no tiene trabajadores con
 // liquidaciones de sueldo propias) — se excluye siempre de la búsqueda.
-const SLUGS_EXCLUIDOS = new Set(['edificio_gestionpro']);
+const RUTS_EXCLUIDOS = new Set(['77788399-2']);
 
+// Desde el rediseño de Kastor (dic 2026) el listado de comunidades sale de su
+// API (GET /api/comunidades, con la cookie de la sesión) y ya no trae el slug
+// (edificio_xxx) que arma las URLs internas: se conoce recién al entrar (ver
+// entrarAComunidad). Las pantallas dentro de cada comunidad no cambiaron.
 export async function obtenerComunidades(page) {
-  const todas = await page.evaluate(() => {
-    const botones = Array.from(document.querySelectorAll('button[data-edificio]'));
-    return botones.map((btn) => {
-      const fila = btn.closest('tr');
-      const celdas = fila ? Array.from(fila.querySelectorAll('td')) : [];
-      return {
-        slug: btn.getAttribute('data-edificio'),
-        rut: celdas[0]?.innerText?.trim() || '',
-        nombre: celdas[1]?.innerText?.trim() || '',
-      };
-    });
-  });
-  return todas.filter((c) => !SLUGS_EXCLUIDOS.has(c.slug));
+  const respuesta = await page.request.get(`${BASE_URL}/api/comunidades`);
+  if (!respuesta.ok()) throw new Error(`Kastor no entregó el listado de comunidades (HTTP ${respuesta.status()}).`);
+  const todas = (await respuesta.json()).map((c) => ({
+    id: c.id,
+    rut: (c.rut || '').trim(),
+    nombre: (c.nombre || '').trim(),
+    slug: null,
+  }));
+  return todas.filter((c) => !RUTS_EXCLUIDOS.has(c.rut));
 }
 
-const DASHBOARD_URL = `${BASE_URL}/login/dashboard/index`;
+const LISTADO_URL = `${BASE_URL}/login`;
 
-export async function entrarAComunidad(page, slug) {
-  // Ir directo por URL a una comunidad sin pasar antes por el botón "Acceder" real
-  // redirige a logout: el click dispara algo (AJAX/handshake) que fija el contexto
-  // de la comunidad en la sesión del servidor, y un goto frío no lo replica.
-  await page.goto(DASHBOARD_URL);
-  await page.waitForSelector('button[data-edificio]', { timeout: 15000 });
-  await Promise.all([
-    page.waitForNavigation({ waitUntil: 'load', timeout: 15000 }),
-    page.locator(`button[data-edificio="${slug}"]`).click(),
-  ]);
+// Entra a la comunidad con su botón "Acceder" del listado y deja comunidad.slug
+// leído de la URL a la que llega (/{slug}/ingresos/index); lo devuelve también.
+// Ir directo por URL a una comunidad no sirve: "Acceder" pide un código de
+// entrada a la API (POST /api/comunidades/{id}/entrada) y lo canjea en
+// /{slug}/ingresos/canje, que es lo que fija la comunidad en la sesión.
+export async function entrarAComunidad(page, comunidad) {
+  await page.goto(LISTADO_URL);
+  const fila = page.locator('tr').filter({ has: page.getByRole('cell', { name: comunidad.nombre, exact: true }) });
+  await fila.getByRole('button', { name: 'Acceder' }).click({ timeout: 15000 });
+  await page.waitForURL(/\/ingresos\/index/, { timeout: 15000 });
+  comunidad.slug = new URL(page.url()).pathname.split('/')[1];
+  return comunidad.slug;
 }
 
-async function irAReporteLiquidaciones(page, slug) {
-  await entrarAComunidad(page, slug);
+async function irAReporteLiquidaciones(page, comunidad) {
+  const slug = await entrarAComunidad(page, comunidad);
   await page.goto(`${BASE_URL}/${slug}/remuneraciones/reporte_liquidaciones`);
   await page.waitForSelector('.tools-menu-btn', { timeout: 15000 });
 }
@@ -206,8 +208,8 @@ export function coincideNombre(consulta, nombre) {
     nombreNorm.includes(p) || (p.length >= 4 && palabrasNombre.some((w) => casiIgual(p, w))));
 }
 
-export async function buscarTrabajadorEnCondominio(page, slug, consulta, valorMesStr) {
-  await irAReporteLiquidaciones(page, slug);
+export async function buscarTrabajadorEnCondominio(page, comunidad, consulta, valorMesStr) {
+  await irAReporteLiquidaciones(page, comunidad);
   if (!(await seleccionarMesEnFiltro(page, valorMesStr))) return null;
 
   const consultaNorm = normalizarRut(consulta);
@@ -299,7 +301,7 @@ export async function obtenerLiquidacion({ consulta, mes, anio, periodos, condom
       let periodo;
       try {
         for (periodo of opciones) {
-          encontrado = await buscarTrabajadorEnCondominio(page, comunidad.slug, consulta, periodo.valor);
+          encontrado = await buscarTrabajadorEnCondominio(page, comunidad, consulta, periodo.valor);
           if (encontrado) break;
         }
       } catch (err) {
