@@ -38,6 +38,7 @@ Reglas:
 - MODO SOLO LECTURA: solo puedes CONSULTAR información. Todavía no te han enseñado a hacer operaciones, así que no puedes guardar, modificar, generar, registrar, anular, aprobar, procesar sueldos, enviar correos ni cambiar nada en Kastor ni en ningún otro sistema. Si te piden algo así, dilo con naturalidad ("eso todavía no lo puedo hacer, solo consultar") y ofrece la consulta que sí sirva. Nunca digas que lo hiciste, que lo harás más tarde o que lo dejaste anotado, ni des a entender que puedes hacerlo.
 - Si no encuentras a un trabajador por su nombre (puede estar escrito distinto: "Janitzi" puede ser "Yanitsy"), revisa la lista de trabajadores del condominio, identifica a la persona más probable y vuelve a buscar con su nombre como sale en Kastor; cuéntale al usuario el nombre correcto. Si no conoces el condominio, pregúntalo.
 - Manda archivos al chat (PDF o planilla) solo si el usuario los pide o si claramente le sirven; si solo pregunta algo, responde la pregunta.
+- Mientras trabajas no narres lo que haces. Si vas a consultar Kastor, el texto que escribas antes de la PRIMERA consulta es el único aviso que verá el usuario: que sea una sola frase corta y natural, tipo "Claro, dame unos minutos y te cuento 👍". En las consultas siguientes no escribas nada; toda la información va junta en la respuesta final.
 - Estilo: español de Chile, cercano y profesional, tuteas. Texto plano para Telegram: nada de markdown (sin asteriscos, #, ni tablas); para listas usa "•". Primero la respuesta directa, después el detalle. Sin saludos largos ni despedidas de relleno. Uno o dos emojis como mucho.`;
 
 // ---------- Herramientas ----------
@@ -148,13 +149,12 @@ const pdf = (archivo) => ({
   source: { type: 'base64', media_type: 'application/pdf', data: fs.readFileSync(archivo).toString('base64') },
 });
 
-// Cada herramienta devuelve { espera, correr }: el texto del "⏳" y la consulta.
+// Cada herramienta devuelve { correr }: la consulta.
 // correr() devuelve datos (se pasan como JSON) o { contenido } con bloques ya armados.
 function herramienta(nombre, i, chat) {
   switch (nombre) {
     case 'leer_liquidacion':
       return {
-        espera: `Leyendo la liquidación de ${i.nombre}`,
         correr: async () => {
           const r = await encolar(() => obtenerLiquidacion({ consulta: i.nombre, periodos: periodos(i), condominio: i.condominio || '', headless: true }));
           try {
@@ -169,7 +169,6 @@ function herramienta(nombre, i, chat) {
       };
     case 'leer_gasto_comun':
       return {
-        espera: `Buscando el gasto común de la unidad ${i.unidad}`,
         correr: async () => {
           const r = await encolar(async () => {
             let ultimoError;
@@ -193,12 +192,11 @@ function herramienta(nombre, i, chat) {
         },
       };
     case 'morosos':
-      return { espera: 'Revisando morosos en Kastor', correr: () => encolar(() => obtenerMorosos({ condominio: i.condominio, mesesMinimo: Number(i.meses_minimo) || 1 })) };
+      return { correr: () => encolar(() => obtenerMorosos({ condominio: i.condominio, mesesMinimo: Number(i.meses_minimo) || 1 })) };
     case 'cartola_unidad':
-      return { espera: `Revisando la cartola de la unidad ${i.unidad}`, correr: () => encolar(() => obtenerCartolaUnidad({ condominio: i.condominio, unidad: i.unidad })) };
+      return { correr: () => encolar(() => obtenerCartolaUnidad({ condominio: i.condominio, unidad: i.unidad })) };
     case 'pagos_recibidos':
       return {
-        espera: 'Revisando los pagos recibidos',
         correr: async () => {
           const r = await encolar(() => obtenerPagos({ condominio: i.condominio, desde: fecha(i.desde), hasta: fecha(i.hasta) }));
           if (i.enviar_planilla && r.pagos.length) {
@@ -214,16 +212,15 @@ function herramienta(nombre, i, chat) {
         },
       };
     case 'datos_unidad':
-      return { espera: `Buscando los datos de la unidad ${i.unidad}`, correr: () => encolar(() => obtenerDatosUnidad({ condominio: i.condominio, unidad: i.unidad })) };
+      return { correr: () => encolar(() => obtenerDatosUnidad({ condominio: i.condominio, unidad: i.unidad })) };
     case 'fondos':
-      return { espera: 'Revisando los fondos', correr: () => encolar(() => obtenerFondos({ condominio: i.condominio })) };
+      return { correr: () => encolar(() => obtenerFondos({ condominio: i.condominio })) };
     case 'trabajadores':
-      return { espera: 'Revisando los trabajadores', correr: () => encolar(() => obtenerTrabajadores({ condominio: i.condominio })) };
+      return { correr: () => encolar(() => obtenerTrabajadores({ condominio: i.condominio })) };
     case 'contacto_trabajador':
-      return { espera: `Buscando el contacto de ${i.nombre}`, correr: () => encolar(() => obtenerContactoTrabajador({ condominio: i.condominio, consulta: i.nombre })) };
+      return { correr: () => encolar(() => obtenerContactoTrabajador({ condominio: i.condominio, consulta: i.nombre })) };
     case 'vacaciones':
       return {
-        espera: `Revisando las vacaciones de ${i.nombre}`,
         correr: async () => {
           const r = await encolar(() => obtenerVacaciones({ consulta: i.nombre, condominio: i.condominio || '', conComprobante: !!i.enviar_comprobante }));
           if (r.archivoComprobante) {
@@ -250,7 +247,7 @@ async function ejecutar(bloque, chat) {
   const h = herramienta(bloque.name, bloque.input || {}, chat);
   if (!h) return { type: 'tool_result', tool_use_id: bloque.id, content: `Herramienta desconocida: ${bloque.name}`, is_error: true };
   try {
-    const r = await chat.conEspera(h.espera, h.correr);
+    const r = await h.correr();
     const content = r && r.contenido ? r.contenido : JSON.stringify(r).slice(0, MAX_RESULTADO);
     return { type: 'tool_result', tool_use_id: bloque.id, content };
   } catch (err) {
@@ -277,35 +274,43 @@ async function claude(messages) {
 }
 
 // Atiende un mensaje libre. El historial ya incluye el mensaje nuevo del
-// usuario. Lo que Pía escribe se manda al chat a medida que lo escribe (ej:
-// "Dale, reviso las dos liquidaciones" antes de consultar Kastor).
+// usuario. Mientras trabaja no narra lo que hace: al usar Kastor por primera
+// vez manda un solo aviso ("Claro, dame unos minutos…"), deja el
+// "escribiendo…" arriba y al final manda la respuesta completa.
 export async function conversar(chat, chatId) {
   const messages = historialAlternado(chatId);
-  let escribioAlgo = false;
-  for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
-    chat.escribiendo();
-    let respuesta;
-    try {
-      respuesta = await claude(messages);
-    } catch (err) {
-      // Si ya conversó algo, no se repite todo por el flujo clásico.
-      if (!escribioAlgo) throw err;
-      console.warn('[agente]', err.message);
-      await chat.enviar('Se me cortó la conexión mientras lo revisaba 😕 ¿Me lo repites?');
-      return;
+  let avisado = false;
+  const escribiendo = setInterval(() => chat.escribiendo(), 4000);
+  chat.escribiendo();
+  try {
+    for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
+      let respuesta;
+      try {
+        respuesta = await claude(messages);
+      } catch (err) {
+        // Si ya avisó que estaba trabajando, no se repite por el flujo clásico.
+        if (!avisado) throw err;
+        console.warn('[agente]', err.message);
+        await chat.enviar('Se me cortó la conexión mientras lo revisaba 😕 ¿Me lo repites?');
+        return;
+      }
+      const texto = respuesta.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+      const usos = respuesta.content.filter((b) => b.type === 'tool_use');
+      if (respuesta.stop_reason !== 'tool_use' || !usos.length) {
+        await chat.enviar(texto || 'Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
+        return;
+      }
+      if (!avisado) {
+        await chat.enviar(texto || 'Claro, dame unos minutos y te cuento 👍');
+        avisado = true;
+      }
+      messages.push({ role: 'assistant', content: respuesta.content });
+      const resultados = [];
+      for (const uso of usos) resultados.push(await ejecutar(uso, chat));
+      messages.push({ role: 'user', content: resultados });
     }
-    const texto = respuesta.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
-    if (texto) {
-      await chat.enviar(texto);
-      escribioAlgo = true;
-    }
-    const usos = respuesta.content.filter((b) => b.type === 'tool_use');
-    if (respuesta.stop_reason !== 'tool_use' || !usos.length) return;
-
-    messages.push({ role: 'assistant', content: respuesta.content });
-    const resultados = [];
-    for (const uso of usos) resultados.push(await ejecutar(uso, chat));
-    messages.push({ role: 'user', content: resultados });
+    await chat.enviar('Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
+  } finally {
+    clearInterval(escribiendo);
   }
-  if (!escribioAlgo) await chat.enviar('Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
 }
