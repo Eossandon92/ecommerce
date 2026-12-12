@@ -41,17 +41,18 @@ function requiereAuth(req, res) {
 // cuenta, así Activepieces no queda esperando las búsquedas largas en Kastor.
 app.post('/bot/mensaje', (req, res) => {
   if (!requiereAuth(req, res)) return;
-  const { chatId, messageId, texto, respuesta } = req.body || {};
-  if (!chatId || respuesta === undefined) {
+  // audioId: file_id de un mensaje de voz de Telegram (el bot lo transcribe).
+  const { chatId, messageId, texto, audioId, respuesta } = req.body || {};
+  if (!chatId || (respuesta === undefined && !audioId)) {
     return res.status(400).json({ error: 'Faltan campos: chatId, respuesta' });
   }
-  let datos;
+  let datos = {};
   try {
-    datos = interpretarClaude(respuesta);
+    if (respuesta !== undefined && !audioId) datos = interpretarClaude(respuesta);
   } catch (err) {
     return res.status(400).json({ error: `La respuesta de Claude no es JSON válido: ${err.message}` });
   }
-  recibirMensaje({ chatId, messageId, texto, datos });
+  recibirMensaje({ chatId, messageId, texto: audioId ? '' : texto, audioId, datos });
   res.status(202).json({ ok: true });
 });
 

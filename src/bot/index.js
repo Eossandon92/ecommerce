@@ -6,6 +6,7 @@ import { PROCESOS_LECTURA } from './procesos/lectura/index.js';
 import { PROCESOS_ESCRITURA } from './procesos/escritura/index.js';
 import { MODULOS, moduloContratado } from './planes.js';
 import { conversar } from './agente.js';
+import { audioDisponible, transcribir } from './audio.js';
 
 // Un proceso por cada "tipo" que reconoce Claude: los de lectura vienen en
 // todos los planes; los de escritura solo si el cliente tiene su módulo.
@@ -36,7 +37,7 @@ export function recibirMensaje(mensaje) {
   return actual;
 }
 
-async function atender({ chatId, messageId, texto, datos: datosClaude }) {
+async function atender({ chatId, messageId, texto, audioId, datos: datosClaude }) {
   let datos = datosClaude || {};
   const chat = crearChat({ chatId, messageId });
   // Todo lo que manda el bot queda en la memoria de la conversación.
@@ -51,6 +52,28 @@ async function atender({ chatId, messageId, texto, datos: datosClaude }) {
   await chat.reaccionar('👀');
 
   try {
+    // Mensaje de voz: se transcribe y sigue como si lo hubiera escrito (lo que
+    // interpretó Activepieces no sirve, venía sin texto).
+    if (audioId && !texto) {
+      if (!audioDisponible()) {
+        await chat.enviar('Todavía no puedo escuchar audios 🙈 ¿Me lo escribes?');
+        await chat.reaccionar(null);
+        return;
+      }
+      try {
+        texto = await transcribir(audioId);
+      } catch (err) {
+        console.warn('[audio]', err.message);
+      }
+      if (!texto) {
+        await chat.enviar('No logré entender el audio 😕 ¿Me lo repites o me lo escribes?');
+        await chat.reaccionar(null);
+        return;
+      }
+      console.log(`[audio] transcrito: ${texto}`);
+      datos = {};
+    }
+
     const previo = leerEstado(chatId);
 
     if (previo && esBoton(texto, CANCELAR)) {
