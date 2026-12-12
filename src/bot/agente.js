@@ -1,0 +1,311 @@
+import fs from 'node:fs';
+import { encolar } from '../cola.js';
+import { obtenerLiquidacion } from '../kastor.js';
+import { obtenerGastoComun } from '../gastoComun.js';
+import { obtenerVacaciones } from '../vacaciones.js';
+import {
+  obtenerMorosos, obtenerCartolaUnidad, obtenerPagos, obtenerDatosUnidad,
+  obtenerFondos, obtenerTrabajadores, obtenerContactoTrabajador,
+} from '../consultas.js';
+import { CONDOMINIOS, mesesRecientes } from './comun.js';
+import { historialAlternado } from './ia.js';
+import { SOLO_LECTURA } from './planes.js';
+
+// Pía como agente: Claude conversa libremente y decide qué consultar en Kastor
+// usando herramientas (todas de SOLO LECTURA). Puede encadenar varias
+// consultas, leer los PDF (liquidaciones, gastos comunes) y razonar con ellos.
+// Cada herramienta declara si es de lectura; con PIA_SOLO_LECTURA (por defecto)
+// el agente solo recibe y solo puede ejecutar las de lectura.
+const MODELO_AGENTE = process.env.ANTHROPIC_MODEL_AGENTE || 'claude-sonnet-5-5';
+const MAX_VUELTAS = 10;
+const MAX_RESULTADO = 30000; // caracteres de JSON por herramienta
+
+const hoyChile = () => new Date().toLocaleDateString('es-CL', {
+  timeZone: 'America/Santiago', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+});
+
+const prompt = () => `Eres Pía, la asistente de GestionPro, una administradora de condominios en Chile. Conversas por Telegram con los administradores y su equipo. Hoy es ${hoyChile()}.
+
+Eres una asistente inteligente de verdad: entiendes lo que te piden aunque esté mal escrito o sea vago, conversas con naturalidad, razonas, analizas, comparas, explicas y das tu opinión profesional cuando sirve. Sabes de administración de condominios, cobranza de gastos comunes, la Ley de Copropiedad Inmobiliaria y de remuneraciones y legislación laboral chilena (sueldo base, gratificación, horas extra, bonos, asignaciones no imponibles, AFP, salud, seguro de cesantía, impuesto único, licencias, finiquitos, vacaciones).
+
+Tienes acceso a Kastor (el sistema de la administradora) a través de tus herramientas. Úsalas cada vez que la respuesta dependa de datos reales; puedes llamar varias, una tras otra, para responder una sola pregunta (por ejemplo, para comparar dos sueldos, lee ambas liquidaciones). Cuando lees una liquidación o un gasto común recibes el PDF completo: léelo con detalle y analízalo; no te limites a ofrecer mandarlo.
+
+Condominios: ${CONDOMINIOS.join(', ')}.
+
+Reglas:
+- Usa SOLO datos que salgan de las herramientas; nunca inventes montos, nombres, fechas ni unidades. Copia los montos tal como vienen. Si haces cálculos, muéstralos.
+- Si falta un dato imprescindible (por ejemplo, el condominio para consultar morosos), pregúntalo de forma breve y natural. Para buscar un trabajador el condominio es opcional (sin él se busca en todos, solo que demora más). Si no dicen mes, usa el más reciente.
+- MODO SOLO LECTURA: solo puedes CONSULTAR información. Todavía no te han enseñado a hacer operaciones, así que no puedes guardar, modificar, generar, registrar, anular, aprobar, procesar sueldos, enviar correos ni cambiar nada en Kastor ni en ningún otro sistema. Si te piden algo así, dilo con naturalidad ("eso todavía no lo puedo hacer, solo consultar") y ofrece la consulta que sí sirva. Nunca digas que lo hiciste, que lo harás más tarde o que lo dejaste anotado, ni des a entender que puedes hacerlo.
+- Si no encuentras a un trabajador por su nombre (puede estar escrito distinto: "Janitzi" puede ser "Yanitsy"), revisa la lista de trabajadores del condominio, identifica a la persona más probable y vuelve a buscar con su nombre como sale en Kastor; cuéntale al usuario el nombre correcto. Si no conoces el condominio, pregúntalo.
+- Manda archivos al chat (PDF o planilla) solo si el usuario los pide o si claramente le sirven; si solo pregunta algo, responde la pregunta.
+- Estilo: español de Chile, cercano y profesional, tuteas. Texto plano para Telegram: nada de markdown (sin asteriscos, #, ni tablas); para listas usa "•". Primero la respuesta directa, después el detalle. Sin saludos largos ni despedidas de relleno. Uno o dos emojis como mucho.`;
+
+// ---------- Herramientas ----------
+const condominio = { type: 'string', description: 'Nombre del condominio (puede ser parcial, ej "Santa Rosa").' };
+const unidad = { type: 'string', description: 'Unidad tal como la dice el usuario (ej "304", "casa 11", "bodega 38").' };
+const mes = { type: 'string', description: 'Mes en español, minúsculas, sin tilde (ej "octubre"). Omitir para el más reciente.' };
+const anio = { type: 'integer', description: 'Año (ej 2026).' };
+
+const TODAS_LAS_HERRAMIENTAS = [
+  {
+    name: 'leer_liquidacion',
+    description: 'Lee la liquidación de sueldo (PDF) de un trabajador desde Kastor. Devuelve el PDF para que lo analices (haberes, descuentos, líquido, días trabajados, etc.). Para comparar sueldos, llámala una vez por persona.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        nombre: { type: 'string', description: 'Nombre o RUT del trabajador.' },
+        condominio, mes, anio,
+        enviar_pdf: { type: 'boolean', description: 'true solo si el usuario quiere recibir el PDF en el chat.' },
+      },
+      required: ['nombre'],
+    },
+  },
+  {
+    name: 'leer_gasto_comun',
+    description: 'Lee la nota de cobro (boleta de gasto común, PDF) de una unidad para un mes. Devuelve el PDF para analizarlo, más propietario y correo.',
+    input_schema: {
+      type: 'object',
+      properties: { condominio, unidad, mes, anio, enviar_pdf: { type: 'boolean', description: 'true si el usuario quiere recibir el PDF en el chat.' } },
+      required: ['condominio', 'unidad'],
+    },
+  },
+  {
+    name: 'morosos',
+    description: 'Unidades morosas de un condominio: unidad, nombre, meses adeudados, períodos y total.',
+    input_schema: {
+      type: 'object',
+      properties: { condominio, meses_minimo: { type: 'integer', description: 'Mínimo de meses de deuda (por defecto 1).' } },
+      required: ['condominio'],
+    },
+  },
+  {
+    name: 'cartola_unidad',
+    description: 'Cartola del año en curso de una unidad: deuda actual, propietario, último pago y todos los movimientos (cobros y pagos).',
+    input_schema: { type: 'object', properties: { condominio, unidad }, required: ['condominio', 'unidad'] },
+  },
+  {
+    name: 'pagos_recibidos',
+    description: 'Pagos de gasto común recibidos en un condominio entre dos fechas (fecha, folio, unidad, nombre, forma de pago, monto).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        condominio,
+        desde: { type: 'string', description: 'Fecha inicial AAAA-MM-DD.' },
+        hasta: { type: 'string', description: 'Fecha final AAAA-MM-DD.' },
+        enviar_planilla: { type: 'boolean', description: 'true si conviene mandar la lista completa como planilla Excel.' },
+      },
+      required: ['condominio', 'desde', 'hasta'],
+    },
+  },
+  {
+    name: 'datos_unidad',
+    description: 'Datos de una unidad: responsable, propietario, sus correos, alícuota, fecha de entrega y elementos asociados.',
+    input_schema: { type: 'object', properties: { condominio, unidad }, required: ['condominio', 'unidad'] },
+  },
+  {
+    name: 'fondos',
+    description: 'Fondos del condominio (fondo de reserva, operaciones, etc.) con su saldo y el total.',
+    input_schema: { type: 'object', properties: { condominio }, required: ['condominio'] },
+  },
+  {
+    name: 'trabajadores',
+    description: 'Trabajadores vigentes de un condominio: nombre, RUT, fecha de contrato, tipo de contrato y tipo de sueldo.',
+    input_schema: { type: 'object', properties: { condominio }, required: ['condominio'] },
+  },
+  {
+    name: 'contacto_trabajador',
+    description: 'Correo, teléfono y celular de un trabajador vigente.',
+    input_schema: { type: 'object', properties: { condominio, nombre: { type: 'string' } }, required: ['condominio', 'nombre'] },
+  },
+  {
+    name: 'vacaciones',
+    description: 'Vacaciones de un trabajador: días hábiles y progresivos disponibles, usados, inicio de contrato e historial.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        nombre: { type: 'string' },
+        condominio,
+        enviar_comprobante: { type: 'boolean', description: 'true si el usuario quiere el PDF del último comprobante.' },
+      },
+      required: ['nombre'],
+    },
+  },
+];
+
+// Todas las de arriba son de solo lectura. Una herramienta que cambie algo en
+// Kastor debe agregarse a ESCRITURA (y solo se entrega sin PIA_SOLO_LECTURA).
+const ESCRITURA = new Set();
+const HERRAMIENTAS = TODAS_LAS_HERRAMIENTAS.filter((h) => !SOLO_LECTURA || !ESCRITURA.has(h.name));
+const PERMITIDAS = new Set(HERRAMIENTAS.map((h) => h.name));
+
+const fecha = (s) => {
+  const [a, m, d] = String(s).split('-').map(Number);
+  return new Date(a, m - 1, d);
+};
+const periodos = (i) => (i.mes ? [{ mes: i.mes, anio: i.anio || 2026 }] : mesesRecientes());
+const pdf = (archivo) => ({
+  type: 'document',
+  source: { type: 'base64', media_type: 'application/pdf', data: fs.readFileSync(archivo).toString('base64') },
+});
+
+// Cada herramienta devuelve { espera, correr }: el texto del "⏳" y la consulta.
+// correr() devuelve datos (se pasan como JSON) o { contenido } con bloques ya armados.
+function herramienta(nombre, i, chat) {
+  switch (nombre) {
+    case 'leer_liquidacion':
+      return {
+        espera: `Leyendo la liquidación de ${i.nombre}`,
+        correr: async () => {
+          const r = await encolar(() => obtenerLiquidacion({ consulta: i.nombre, periodos: periodos(i), condominio: i.condominio || '', headless: true }));
+          try {
+            if (i.enviar_pdf) {
+              await chat.enviarDocumento(r.archivo, `Liquidacion_${r.nombre}_${r.mes}_${r.anio}.pdf`.replace(/\s+/g, '_'), `Liquidación de ${r.nombre} · ${r.mes} ${r.anio}`);
+            }
+            return { contenido: [{ type: 'text', text: `Liquidación de ${r.nombre} (${r.comunidad}) · ${r.mes} ${r.anio}${i.enviar_pdf ? ' (PDF enviado al chat)' : ''}:` }, pdf(r.archivo)] };
+          } finally {
+            fs.unlink(r.archivo, () => {});
+          }
+        },
+      };
+    case 'leer_gasto_comun':
+      return {
+        espera: `Buscando el gasto común de la unidad ${i.unidad}`,
+        correr: async () => {
+          const r = await encolar(async () => {
+            let ultimoError;
+            for (const p of periodos(i)) {
+              try {
+                return await obtenerGastoComun({ condominio: i.condominio, unidad: i.unidad, mes: p.mes, anio: p.anio, headless: true });
+              } catch (err) {
+                ultimoError = err;
+                if (!/No hay nota de cobro/i.test(err.message)) throw err;
+              }
+            }
+            throw ultimoError;
+          });
+          try {
+            if (i.enviar_pdf) await chat.enviarDocumento(r.archivo, r.nombreArchivo, `Gasto común unidad ${r.unidad} · ${r.comunidad} · ${r.periodo}`);
+            const meta = { comunidad: r.comunidad, unidad: r.unidad, periodo: r.periodo, propietario: r.propietario, correoPropietario: r.correoPropietario, pdfEnviadoAlChat: !!i.enviar_pdf };
+            return { contenido: [{ type: 'text', text: JSON.stringify(meta) }, pdf(r.archivo)] };
+          } finally {
+            fs.unlink(r.archivo, () => {});
+          }
+        },
+      };
+    case 'morosos':
+      return { espera: 'Revisando morosos en Kastor', correr: () => encolar(() => obtenerMorosos({ condominio: i.condominio, mesesMinimo: Number(i.meses_minimo) || 1 })) };
+    case 'cartola_unidad':
+      return { espera: `Revisando la cartola de la unidad ${i.unidad}`, correr: () => encolar(() => obtenerCartolaUnidad({ condominio: i.condominio, unidad: i.unidad })) };
+    case 'pagos_recibidos':
+      return {
+        espera: 'Revisando los pagos recibidos',
+        correr: async () => {
+          const r = await encolar(() => obtenerPagos({ condominio: i.condominio, desde: fecha(i.desde), hasta: fecha(i.hasta) }));
+          if (i.enviar_planilla && r.pagos.length) {
+            await chat.enviarPlanilla(
+              `Pagos_${r.comunidad.replace(/\s+/g, '_')}_${i.desde}_al_${i.hasta}.csv`,
+              ['Fecha', 'N° ingreso', 'Unidad', 'Nombre', 'Forma de pago', 'Monto'],
+              r.pagos.map((x) => [x.fecha, x.folio, x.unidad, x.nombre || '', x.forma, x.monto]),
+              '📎 Pagos para abrir en Excel',
+            );
+            r.planillaEnviadaAlChat = true;
+          }
+          return r;
+        },
+      };
+    case 'datos_unidad':
+      return { espera: `Buscando los datos de la unidad ${i.unidad}`, correr: () => encolar(() => obtenerDatosUnidad({ condominio: i.condominio, unidad: i.unidad })) };
+    case 'fondos':
+      return { espera: 'Revisando los fondos', correr: () => encolar(() => obtenerFondos({ condominio: i.condominio })) };
+    case 'trabajadores':
+      return { espera: 'Revisando los trabajadores', correr: () => encolar(() => obtenerTrabajadores({ condominio: i.condominio })) };
+    case 'contacto_trabajador':
+      return { espera: `Buscando el contacto de ${i.nombre}`, correr: () => encolar(() => obtenerContactoTrabajador({ condominio: i.condominio, consulta: i.nombre })) };
+    case 'vacaciones':
+      return {
+        espera: `Revisando las vacaciones de ${i.nombre}`,
+        correr: async () => {
+          const r = await encolar(() => obtenerVacaciones({ consulta: i.nombre, condominio: i.condominio || '', conComprobante: !!i.enviar_comprobante }));
+          if (r.archivoComprobante) {
+            try {
+              await chat.enviarDocumento(r.archivoComprobante, r.nombreComprobante, `Comprobante de vacaciones de ${r.nombre}`);
+              r.comprobanteEnviadoAlChat = true;
+            } finally {
+              fs.unlink(r.archivoComprobante, () => {});
+            }
+          }
+          delete r.archivoComprobante;
+          return r;
+        },
+      };
+    default:
+      return null;
+  }
+}
+
+async function ejecutar(bloque, chat) {
+  if (!PERMITIDAS.has(bloque.name)) {
+    return { type: 'tool_result', tool_use_id: bloque.id, content: 'No permitido: Pía está en modo solo lectura.', is_error: true };
+  }
+  const h = herramienta(bloque.name, bloque.input || {}, chat);
+  if (!h) return { type: 'tool_result', tool_use_id: bloque.id, content: `Herramienta desconocida: ${bloque.name}`, is_error: true };
+  try {
+    const r = await chat.conEspera(h.espera, h.correr);
+    const content = r && r.contenido ? r.contenido : JSON.stringify(r).slice(0, MAX_RESULTADO);
+    return { type: 'tool_result', tool_use_id: bloque.id, content };
+  } catch (err) {
+    const extra = err.coincidencias ? ` Coincidencias: ${err.coincidencias.join(', ')}.` : '';
+    console.warn(`[agente] ${bloque.name}: ${err.message.split('\n')[0]}`);
+    return { type: 'tool_result', tool_use_id: bloque.id, content: `Error: ${err.message.split('\n')[0]}${extra}`, is_error: true };
+  }
+}
+
+async function claude(messages) {
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': process.env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({ model: MODELO_AGENTE, max_tokens: 2500, system: prompt(), tools: HERRAMIENTAS, messages }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const json = await r.json();
+  if (!r.ok) throw new Error(json?.error?.message || `Claude respondió ${r.status}`);
+  return json;
+}
+
+// Atiende un mensaje libre. El historial ya incluye el mensaje nuevo del
+// usuario. Lo que Pía escribe se manda al chat a medida que lo escribe (ej:
+// "Dale, reviso las dos liquidaciones" antes de consultar Kastor).
+export async function conversar(chat, chatId) {
+  const messages = historialAlternado(chatId);
+  let escribioAlgo = false;
+  for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
+    chat.escribiendo();
+    let respuesta;
+    try {
+      respuesta = await claude(messages);
+    } catch (err) {
+      // Si ya conversó algo, no se repite todo por el flujo clásico.
+      if (!escribioAlgo) throw err;
+      console.warn('[agente]', err.message);
+      await chat.enviar('Se me cortó la conexión mientras lo revisaba 😕 ¿Me lo repites?');
+      return;
+    }
+    const texto = respuesta.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+    if (texto) {
+      await chat.enviar(texto);
+      escribioAlgo = true;
+    }
+    const usos = respuesta.content.filter((b) => b.type === 'tool_use');
+    if (respuesta.stop_reason !== 'tool_use' || !usos.length) return;
+
+    messages.push({ role: 'assistant', content: respuesta.content });
+    const resultados = [];
+    for (const uso of usos) resultados.push(await ejecutar(uso, chat));
+    messages.push({ role: 'user', content: resultados });
+  }
+  if (!escribioAlgo) await chat.enviar('Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
+}

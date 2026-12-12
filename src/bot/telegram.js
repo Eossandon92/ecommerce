@@ -122,5 +122,7 @@ export function crearChat({ chatId, messageId }) {
     }
   }
 
-  return { chatId, enviar, reaccionar, conEspera, enviarDocumento, enviarPlanilla };
+  const escribiendo = () => telegram('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+
+  return { chatId, enviar, reaccionar, conEspera, enviarDocumento, enviarPlanilla, escribiendo };
 }

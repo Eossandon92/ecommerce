@@ -5,6 +5,7 @@ import { CANCELAR, esBoton, BOTON_MENU, MENU_PRINCIPAL, SUBMENUS, BOTONES_ACCION
 import { PROCESOS_LECTURA } from './procesos/lectura/index.js';
 import { PROCESOS_ESCRITURA } from './procesos/escritura/index.js';
 import { MODULOS, moduloContratado } from './planes.js';
+import { conversar } from './agente.js';
 
 // Un proceso por cada "tipo" que reconoce Claude: los de lectura vienen en
 // todos los planes; los de escritura solo si el cliente tiene su módulo.
@@ -83,6 +84,20 @@ async function atender({ chatId, messageId, texto, datos: datosClaude }) {
       datos = { tipo };
       previoUsable = null;
       borrarEstado(chatId);
+    } else if (iaDisponible() && !previo) {
+      // Mensaje libre: Pía conversa como agente y decide qué consultar en
+      // Kastor. Si la IA falla, sigue el flujo clásico de abajo.
+      anotar(chatId, 'user', texto);
+      try {
+        await conversar(chat, chatId);
+        await chat.reaccionar(null);
+        return;
+      } catch (err) {
+        console.warn('[agente] falló, sigue el flujo clásico:', err.message);
+      }
+      const ia = await interpretar(chatId, texto || '');
+      if (ia && (ia.tipo || !datos.tipo)) datos = ia;
+      tipo = datos.tipo || '';
     } else {
       // La IA del servidor interpreta con el historial del chat ("¿y el 1012?").
       // Si no está configurada o falla, se usa lo que mandó Activepieces.
@@ -99,7 +114,7 @@ async function atender({ chatId, messageId, texto, datos: datosClaude }) {
         datos = { ...datos, tipo };
       }
     }
-    anotar(chatId, 'user', texto);
+    if (!(iaDisponible() && !previo && !accion)) anotar(chatId, 'user', texto);
     const proceso = PROCESOS[tipo];
     if (!proceso && iaDisponible()) {
       const respuesta = await charlar(chatId);

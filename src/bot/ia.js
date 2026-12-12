@@ -5,7 +5,7 @@ import { PROMPT_INTERPRETAR } from './promptInterpretar.js';
 // - redactar(): convierte los datos de Kastor en una respuesta natural.
 // Sin ANTHROPIC_API_KEY todo sigue funcionando como antes (plantillas fijas).
 const MODELO = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
-const MAX_HISTORIAL = 12;
+const MAX_HISTORIAL = 20;
 const TTL_HISTORIAL_MS = 60 * 60 * 1000;
 
 export const iaDisponible = () => !!process.env.ANTHROPIC_API_KEY;
@@ -26,6 +26,9 @@ function historial(chatId) {
   const h = historiales.get(String(chatId));
   return h && h.expira > Date.now() ? h.mensajes : [];
 }
+
+// Historial del chat listo para la API (lo usa el agente).
+export const historialAlternado = (chatId) => turnosAlternados(historial(chatId));
 
 // La API exige turnos alternados que empiecen por "user".
 function turnosAlternados(mensajes) {

@@ -152,5 +152,5 @@ export const TEXTO_MENU = [
   '• Liquidación de sueldo en PDF',
   '• Correo y teléfono de un trabajador',
   '',
-  'Escríbeme lo que necesitas, por ejemplo "morosos de Santa Rosa" o "¿cuánto debe el 304 de Santa Rosa?", o toca un botón 👇',
+  'Háblame como le hablarías a una persona: también puedo analizar y comparar, por ejemplo "¿por qué Juan gana menos que Pedro?" o "¿quién debe más en Santa Rosa y desde cuándo?". O toca un botón 👇',
 ].join('\n');
