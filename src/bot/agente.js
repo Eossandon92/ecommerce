@@ -7,7 +7,7 @@ import {
   obtenerMorosos, obtenerCartolaUnidad, obtenerPagos, obtenerDatosUnidad,
   obtenerFondos, obtenerTrabajadores, obtenerContactoTrabajador,
 } from '../consultas.js';
-import { CONDOMINIOS, mesesRecientes } from './comun.js';
+import { CONDOMINIOS, mesesRecientes, mesesHaciaAtras } from './comun.js';
 import { historialAlternado } from './ia.js';
 import { SOLO_LECTURA } from './planes.js';
 
@@ -68,12 +68,15 @@ const anio = { type: 'integer', description: 'Año (ej 2026).' };
 const TODAS_LAS_HERRAMIENTAS = [
   {
     name: 'leer_liquidacion',
-    description: 'Lee la liquidación de sueldo (PDF) de un trabajador desde Kastor. Devuelve el PDF para que lo analices (haberes, descuentos, líquido, días trabajados, etc.). Para comparar sueldos, llámala una vez por persona.',
+    description: 'Lee las liquidaciones de sueldo (PDF) de UN trabajador desde Kastor y las devuelve para que las analices (haberes, descuentos, líquido, días trabajados, etc.). Para varias del mismo trabajador ("las 3 últimas", "de agosto a octubre") usa cantidad en UNA sola llamada, no una llamada por mes. Si no hay liquidación de un mes (ej. el mes en curso aún no se procesa), se salta solo y sigue con los anteriores. Para comparar personas, una llamada por persona.',
     input_schema: {
       type: 'object',
       properties: {
         nombre: { type: 'string', description: 'Nombre o RUT del trabajador.' },
-        condominio, mes, anio,
+        condominio,
+        mes: { type: 'string', description: 'El mes más reciente que se quiere, en español, minúsculas, sin tilde (ej "octubre"). Omitir para partir desde la más reciente que exista.' },
+        anio,
+        cantidad: { type: 'integer', description: 'Cuántas liquidaciones traer hacia atrás desde ese mes (1 a 6). Por defecto 1.' },
         enviar_pdf: { type: 'boolean', description: 'true solo si el usuario quiere recibir el PDF en el chat.' },
       },
       required: ['nombre'],
@@ -174,14 +177,24 @@ function herramienta(nombre, i, chat) {
     case 'leer_liquidacion':
       return {
         correr: async () => {
-          const r = await encolar(() => obtenerLiquidacion({ consulta: i.nombre, periodos: periodos(i), condominio: i.condominio || '', headless: true }));
+          const cantidad = Math.min(Math.max(Number(i.cantidad) || 1, 1), 6);
+          // Se buscan un par de meses extra por si los más recientes aún no existen.
+          const meses = mesesHaciaAtras(cantidad + 2, i.mes, i.anio);
+          const r = await encolar(() => obtenerLiquidacion({ consulta: i.nombre, periodos: meses, condominio: i.condominio || '', cantidad, headless: true }));
           try {
-            if (i.enviar_pdf) {
-              await chat.enviarDocumento(r.archivo, `Liquidacion_${r.nombre}_${r.mes}_${r.anio}.pdf`.replace(/\s+/g, '_'), `Liquidación de ${r.nombre} · ${r.mes} ${r.anio}`);
+            const contenido = [];
+            for (const l of r.liquidaciones) {
+              if (i.enviar_pdf) {
+                await chat.enviarDocumento(l.archivo, `Liquidacion_${r.nombre}_${l.mes}_${l.anio}.pdf`.replace(/\s+/g, '_'), `Liquidación de ${r.nombre} · ${l.mes} ${l.anio}`);
+              }
+              contenido.push({ type: 'text', text: `Liquidación de ${r.nombre} (${r.comunidad}) · ${l.mes} ${l.anio}${i.enviar_pdf ? ' (PDF enviado al chat)' : ''}:` }, pdf(l.archivo));
             }
-            return { contenido: [{ type: 'text', text: `Liquidación de ${r.nombre} (${r.comunidad}) · ${r.mes} ${r.anio}${i.enviar_pdf ? ' (PDF enviado al chat)' : ''}:` }, pdf(r.archivo)] };
+            if (r.liquidaciones.length < cantidad) {
+              contenido.push({ type: 'text', text: `Solo había ${r.liquidaciones.length} de las ${cantidad} pedidas en los meses revisados (${meses.map((m) => `${m.mes} ${m.anio}`).join(', ')}).` });
+            }
+            return { contenido };
           } finally {
-            fs.unlink(r.archivo, () => {});
+            for (const l of r.liquidaciones) fs.unlink(l.archivo, () => {});
           }
         },
       };

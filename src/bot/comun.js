@@ -74,6 +74,23 @@ export function mesesRecientes() {
   return [actual, anterior];
 }
 
+// Los últimos `n` meses (el actual primero) partiendo de mes/anio, o de hoy
+// en Chile si no se indica. Para "las 3 últimas liquidaciones".
+export function mesesHaciaAtras(n, mes, anio) {
+  let [a, m] = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Santiago' }).split('-').map(Number);
+  if (mes && MESES.includes(mes)) {
+    m = MESES.indexOf(mes) + 1;
+    a = Number(anio) || a;
+  }
+  const lista = [];
+  for (let i = 0; i < n; i++) {
+    lista.push({ mes: MESES[m - 1], anio: a });
+    m -= 1;
+    if (m === 0) { m = 12; a -= 1; }
+  }
+  return lista;
+}
+
 // $ 1.358.906 (negativos con signo).
 export const pesos = (v) =>
   v === null || v === undefined ? '-' : `${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString('es-CL')}`;

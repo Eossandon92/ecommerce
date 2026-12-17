@@ -266,7 +266,10 @@ export async function descargarLiquidacion(page, { dataId, nombre }, { valorDesd
 // `periodos` ([{mes, anio}, ...], en orden de preferencia) reemplaza a mes/anio
 // cuando no se sabe el mes: en cada condominio se prueba el primero y, si el
 // trabajador no tiene liquidación ese mes, el siguiente (ej. "la última").
-export async function obtenerLiquidacion({ consulta, mes, anio, periodos, condominio, headless = true, downloadDir }) {
+// `cantidad` > 1 ("las 3 últimas"): después de encontrarlo, sigue con los
+// períodos siguientes en el mismo condominio y la misma sesión hasta juntar
+// esa cantidad; vienen en `liquidaciones` (la primera también en archivo/mes/anio).
+export async function obtenerLiquidacion({ consulta, mes, anio, periodos, condominio, cantidad = 1, headless = true, downloadDir }) {
   const opciones = (periodos || [{ mes, anio }]).map((p) => ({ ...p, valor: valorMes(p.mes, p.anio) }));
   const etiqueta = opciones.map((p) => etiquetaMes(p.mes, p.anio)).join(' ni ');
   const browser = await chromium.launch({ headless });
@@ -309,13 +312,24 @@ export async function obtenerLiquidacion({ consulta, mes, anio, periodos, condom
         continue;
       }
       if (encontrado) {
-        const archivo = await descargarLiquidacion(page, encontrado, {
-          valorDesde: periodo.valor,
-          valorHasta: periodo.valor,
-          etiquetaArchivo: etiquetaMes(periodo.mes, periodo.anio),
+        const descargar = (fila, p) => descargarLiquidacion(page, fila, {
+          valorDesde: p.valor,
+          valorHasta: p.valor,
+          etiquetaArchivo: etiquetaMes(p.mes, p.anio),
           downloadDir,
         });
-        return { ...encontrado, comunidad: comunidad.nombre, slug: comunidad.slug, archivo, mes: periodo.mes, anio: periodo.anio };
+        const liquidaciones = [{ archivo: await descargar(encontrado, periodo), mes: periodo.mes, anio: periodo.anio }];
+        // Meses anteriores en el mismo condominio (un mes sin liquidación se salta).
+        for (const p of opciones.slice(opciones.indexOf(periodo) + 1)) {
+          if (liquidaciones.length >= cantidad) break;
+          try {
+            const fila = await buscarTrabajadorEnCondominio(page, comunidad, encontrado.rut || consulta, p.valor);
+            if (fila) liquidaciones.push({ archivo: await descargar(fila, p), mes: p.mes, anio: p.anio });
+          } catch (err) {
+            console.warn(`Aviso: no se pudo bajar ${etiquetaMes(p.mes, p.anio)} de ${encontrado.nombre}: ${err.message.split('\n')[0]}`);
+          }
+        }
+        return { ...encontrado, comunidad: comunidad.nombre, slug: comunidad.slug, ...liquidaciones[0], liquidaciones };
       }
     }
     throw new Error(
