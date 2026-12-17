@@ -3,6 +3,8 @@ import { encolar } from '../cola.js';
 import { obtenerLiquidacion } from '../kastor.js';
 import { obtenerGastoComun } from '../gastoComun.js';
 import { obtenerVacaciones } from '../vacaciones.js';
+import { calcularFiniquito, CAUSALES_FINIQUITO } from '../finiquito.js';
+import { crearPdfTexto } from './pdfTexto.js';
 import {
   obtenerMorosos, obtenerCartolaUnidad, obtenerPagos, obtenerDatosUnidad,
   obtenerFondos, obtenerTrabajadores, obtenerContactoTrabajador,
@@ -17,7 +19,7 @@ import { SOLO_LECTURA } from './planes.js';
 // Cada herramienta declara si es de lectura; con PIA_SOLO_LECTURA (por defecto)
 // el agente solo recibe y solo puede ejecutar las de lectura.
 const MODELO_AGENTE = process.env.ANTHROPIC_MODEL_AGENTE || 'claude-sonnet-5-5';
-const MAX_VUELTAS = 10;
+const MAX_VUELTAS = 15;
 const MAX_RESULTADO = 30000; // caracteres de JSON por herramienta
 
 const hoyChile = () => new Date().toLocaleDateString('es-CL', {
@@ -45,7 +47,7 @@ Criterios de remuneraciones en Chile que debes aplicar al analizar liquidaciones
 - Otras causas típicas de menos días pagados: ausencias o permisos sin goce de sueldo, ingreso o término de contrato a mitad de mes, o un error de registro.
 - Cuando la liquidación no muestra la causa, dilo, plantea las causas posibles en ese orden de probabilidad y sugiere confirmarlo con quien procesa los sueldos.
 - Para calcular proporcionales se usa un mes de 30 días.
-- Finiquitos: puedes hacer un CÁLCULO REFERENCIAL (nunca el documento oficial: ese lo emite quien procesa los sueldos y se firma ante ministro de fe). Antes de calcular, junta los datos reales: liquidaciones recientes (sueldo y haberes), vacaciones (días pendientes) y la lista de trabajadores (fecha de inicio de contrato). Por renuncia voluntaria (art. 159 N°2) NO corresponden indemnizaciones por años de servicio ni aviso previo; se paga: remuneración de los días trabajados del último mes, feriado pendiente y feriado proporcional (días hábiles convertidos a días corridos sumando los sábados, domingos y feriados que caen dentro, pagados al valor diario = remuneración mensual / 30), más haberes pendientes. Muestra cada partida con su cálculo, di qué supuestos usaste y deja claro que es referencial. No inventes datos que no estén en Kastor.
+- Finiquitos: usa SIEMPRE la herramienta calcular_finiquito (una sola llamada trae contrato, vacaciones, liquidaciones y los días ya calculados con reglas fijas). No recalcules los días: toma los del cálculo y solo multiplícalos por el valor día (remuneración mensual fija / 30, sacada de la liquidación; sin movilización ni colación). Presenta cada partida con su cuenta, el total bruto, y aclara que es un CÁLCULO REFERENCIAL: el finiquito oficial lo emite quien procesa los sueldos y se firma ante ministro de fe. Si piden el documento, mándalo con enviar_pdf (con la misma advertencia en la nota). Si no te dicen la causal o la fecha de término, pregúntalas antes de calcular.
 
 Tienes acceso a Kastor (el sistema de la administradora) a través de tus herramientas. Úsalas cada vez que la respuesta dependa de datos reales; puedes llamar varias, una tras otra, para responder una sola pregunta (por ejemplo, para comparar dos sueldos, lee ambas liquidaciones). Cuando lees una liquidación o un gasto común recibes el PDF completo: léelo con detalle y analízalo; no te limites a ofrecer mandarlo.
 
@@ -81,6 +83,35 @@ const TODAS_LAS_HERRAMIENTAS = [
         enviar_pdf: { type: 'boolean', description: 'true solo si el usuario quiere recibir el PDF en el chat.' },
       },
       required: ['nombre'],
+    },
+  },
+  {
+    name: 'calcular_finiquito',
+    description: 'Cálculo REFERENCIAL de finiquito de un trabajador en UNA sola llamada: busca en Kastor su contrato y vacaciones, calcula con reglas fijas los días de feriado pendiente y proporcional (convertidos a días corridos con los feriados de Chile), días trabajados del último mes y si corresponden indemnizaciones según la causal, y trae sus últimas 3 liquidaciones (PDF) para valorizar. Úsala siempre para finiquitos en vez de calcular por tu cuenta; después solo multiplica los días por el valor día que sale de las liquidaciones.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        nombre: { type: 'string', description: 'Nombre o RUT del trabajador.' },
+        condominio,
+        fecha_termino: { type: 'string', description: 'Último día de trabajo, AAAA-MM-DD.' },
+        causal: { type: 'string', enum: CAUSALES_FINIQUITO, description: 'Causal de término.' },
+      },
+      required: ['nombre', 'fecha_termino', 'causal'],
+    },
+  },
+  {
+    name: 'enviar_pdf',
+    description: 'Arma un PDF con un texto tuyo (ej. el cálculo referencial de un finiquito, un resumen o un análisis) y lo manda al chat. Úsala cuando el usuario pida el documento o "envíamelo". El contenido debe ser el detalle completo, en texto plano.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        titulo: { type: 'string', description: 'Ej "Cálculo referencial de finiquito – Lainet Bracho".' },
+        subtitulo: { type: 'string', description: 'Ej condominio, causal y fecha de término.' },
+        contenido: { type: 'string', description: 'Texto completo del documento (partidas, cálculos, total).' },
+        nota: { type: 'string', description: 'Advertencia al pie (ej. que es referencial).' },
+        nombre_archivo: { type: 'string', description: 'Nombre del archivo, ej "Finiquito_Lainet_Bracho.pdf".' },
+      },
+      required: ['titulo', 'contenido', 'nombre_archivo'],
     },
   },
   {
@@ -199,6 +230,58 @@ function herramienta(nombre, i, chat) {
           }
         },
       };
+    case 'calcular_finiquito':
+      return {
+        correr: async () => {
+          // Contrato y vacaciones, después las últimas 3 liquidaciones (para el valor día).
+          const vac = await encolar(() => obtenerVacaciones({ consulta: i.nombre, condominio: i.condominio || '' }));
+          if (!vac.fechaInicioContrato) throw new Error(`Kastor no muestra la fecha de inicio de contrato de ${vac.nombre}.`);
+          const calculo = calcularFiniquito({
+            inicioContrato: vac.fechaInicioContrato,
+            fechaTermino: i.fecha_termino,
+            causal: i.causal,
+            habilesUtilizados: vac.habilesUtilizados || 0,
+            progresivosDisponibles: vac.progresivosDisponibles || 0,
+          });
+          const termino = i.fecha_termino.split('-').map(Number);
+          const meses = mesesHaciaAtras(5, ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'][termino[1] - 1], termino[0]);
+          let liq = null;
+          try {
+            liq = await encolar(() => obtenerLiquidacion({ consulta: vac.nombre, periodos: meses, condominio: vac.comunidad, cantidad: 3, headless: true }));
+          } catch (err) {
+            console.warn(`[agente] finiquito sin liquidaciones: ${err.message.split('\n')[0]}`);
+          }
+          const datos = {
+            trabajador: vac.nombre,
+            condominio: vac.comunidad,
+            kastorVacaciones: { habilesAcumulados: vac.habilesAcumulados, habilesUtilizados: vac.habilesUtilizados, habilesDisponiblesHoy: vac.habilesDisponibles, progresivosDisponibles: vac.progresivosDisponibles },
+            calculo,
+          };
+          const contenido = [{ type: 'text', text: `CÁLCULO FIJO (no lo recalcules, úsalo tal cual):\n${JSON.stringify(datos, null, 1)}` }];
+          try {
+            for (const l of liq?.liquidaciones || []) {
+              contenido.push({ type: 'text', text: `Liquidación ${l.mes} ${l.anio}:` }, pdf(l.archivo));
+            }
+          } finally {
+            for (const l of liq?.liquidaciones || []) fs.unlink(l.archivo, () => {});
+          }
+          if (!liq) contenido.push({ type: 'text', text: 'No se encontraron liquidaciones recientes: indica que falta la remuneración para valorizar.' });
+          return { contenido };
+        },
+      };
+    case 'enviar_pdf':
+      return {
+        correr: async () => {
+          const archivo = await crearPdfTexto({ titulo: i.titulo, subtitulo: i.subtitulo, contenido: i.contenido, nota: i.nota });
+          try {
+            const nombre = /\.pdf$/i.test(i.nombre_archivo || '') ? i.nombre_archivo : `${i.nombre_archivo || 'Documento'}.pdf`;
+            await chat.enviarDocumento(archivo, nombre.replace(/\s+/g, '_'), i.titulo);
+          } finally {
+            fs.unlink(archivo, () => {});
+          }
+          return { enviado: true };
+        },
+      };
     case 'leer_gasto_comun':
       return {
         correr: async () => {
@@ -281,6 +364,7 @@ async function ejecutar(bloque, chat) {
   try {
     const r = await h.correr();
     const content = r && r.contenido ? r.contenido : JSON.stringify(r).slice(0, MAX_RESULTADO);
+    console.log(`[agente] ${bloque.name}: ok`);
     return { type: 'tool_result', tool_use_id: bloque.id, content };
   } catch (err) {
     const extra = err.coincidencias ? ` Coincidencias: ${err.coincidencias.join(', ')}.` : '';
@@ -289,7 +373,7 @@ async function ejecutar(bloque, chat) {
   }
 }
 
-async function claude(messages) {
+async function claude(messages, { sinHerramientas = false } = {}) {
   const r = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -297,7 +381,15 @@ async function claude(messages) {
       'x-api-key': process.env.ANTHROPIC_API_KEY,
       'anthropic-version': '2023-06-01',
     },
-    body: JSON.stringify({ model: MODELO_AGENTE, max_tokens: 2500, system: prompt(), tools: HERRAMIENTAS, messages }),
+    body: JSON.stringify({
+      model: MODELO_AGENTE,
+      max_tokens: 8000,
+      system: prompt(),
+      tools: HERRAMIENTAS,
+      // Respuesta final obligatoria: ya no puede consultar más, solo responder.
+      ...(sinHerramientas ? { tool_choice: { type: 'none' } } : {}),
+      messages,
+    }),
     signal: AbortSignal.timeout(120000),
   });
   const json = await r.json();
@@ -314,22 +406,41 @@ export async function conversar(chat, chatId) {
   let avisado = false;
   const escribiendo = setInterval(() => chat.escribiendo(), 4000);
   chat.escribiendo();
+  // Cierre cuando se acabaron las vueltas, la respuesta vino vacía o se
+  // cortó: se le pide responder ya con lo que juntó (sin más consultas).
+  const respuestaFinal = async () => {
+    console.log('[agente] pidiendo respuesta final sin herramientas');
+    const ultimo = messages[messages.length - 1];
+    const aviso = { type: 'text', text: '(Ya no puedes hacer más consultas. Responde ahora al usuario con la información que ya tienes; si algo faltó, dilo y explica qué se necesita.)' };
+    if (ultimo && ultimo.role === 'user' && Array.isArray(ultimo.content)) ultimo.content.push(aviso);
+    else messages.push({ role: 'user', content: [aviso] });
+    const r = await claude(messages, { sinHerramientas: true });
+    return r.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+  };
+
   try {
-    for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
+    for (let vuelta = 1; vuelta <= MAX_VUELTAS; vuelta++) {
       let respuesta;
       try {
         respuesta = await claude(messages);
       } catch (err) {
         // Si ya avisó que estaba trabajando, no se repite por el flujo clásico.
         if (!avisado) throw err;
-        console.warn('[agente]', err.message);
+        console.error('[agente]', err);
         await chat.enviar('Se me cortó la conexión mientras lo revisaba 😕 ¿Me lo repites?');
         return;
       }
       const texto = respuesta.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
       const usos = respuesta.content.filter((b) => b.type === 'tool_use');
+      console.log(`[agente] vuelta ${vuelta}: ${respuesta.stop_reason}${usos.length ? ` → ${usos.map((u) => `${u.name}(${JSON.stringify(u.input)})`).join(', ')}` : ''}`);
+
+      if (respuesta.stop_reason === 'end_turn' && texto) {
+        await chat.enviar(texto);
+        return;
+      }
       if (respuesta.stop_reason !== 'tool_use' || !usos.length) {
-        await chat.enviar(texto || 'Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
+        // Vacía o cortada por largo: se pide el cierre en vez de rendirse.
+        await chat.enviar((await respuestaFinal()) || texto || 'No logré armar la respuesta 😕 ¿Me lo pides de nuevo?');
         return;
       }
       if (!avisado) {
@@ -341,7 +452,11 @@ export async function conversar(chat, chatId) {
       for (const uso of usos) resultados.push(await ejecutar(uso, chat));
       messages.push({ role: 'user', content: resultados });
     }
-    await chat.enviar('Me enredé con esta consulta 😅 ¿Me la puedes plantear de otra forma?');
+    await chat.enviar((await respuestaFinal()) || 'No logré armar la respuesta 😕 ¿Me lo pides de nuevo?');
+  } catch (err) {
+    console.error('[agente]', err);
+    if (!avisado) throw err;
+    await chat.enviar('Se me cortó la conexión mientras lo revisaba 😕 ¿Me lo repites?');
   } finally {
     clearInterval(escribiendo);
   }
