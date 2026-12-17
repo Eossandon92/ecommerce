@@ -107,20 +107,22 @@ async function atender({ chatId, messageId, texto, audioId, datos: datosClaude }
       datos = { tipo };
       previoUsable = null;
       borrarEstado(chatId);
-    } else if (iaDisponible() && !previo) {
-      // Mensaje libre: Pía conversa como agente y decide qué consultar en
-      // Kastor. Si la IA falla, sigue el flujo clásico de abajo.
+    } else if (iaDisponible()) {
+      // Todo mensaje libre lo atiende Pía como agente, aunque un proceso del
+      // menú haya quedado esperando una respuesta: el agente ve esa pregunta
+      // en el historial y la resuelve él. Si la IA falla, se avisa en vez de
+      // caer al flujo clásico (que adivina mal con preguntas abiertas).
+      borrarEstado(chatId);
       anotar(chatId, 'user', texto);
       try {
         await conversar(chat, chatId);
         await chat.reaccionar(null);
-        return;
       } catch (err) {
-        console.warn('[agente] falló, sigue el flujo clásico:', err.message);
+        console.error('[agente] falló:', err);
+        await chat.enviar('Tuve un problema técnico y no pude responderte 😕 Inténtalo de nuevo en un momento.');
+        await chat.reaccionar('🤷');
       }
-      const ia = await interpretar(chatId, texto || '');
-      if (ia && (ia.tipo || !datos.tipo)) datos = ia;
-      tipo = datos.tipo || '';
+      return;
     } else {
       // La IA del servidor interpreta con el historial del chat ("¿y el 1012?").
       // Si no está configurada o falla, se usa lo que mandó Activepieces.
@@ -137,7 +139,7 @@ async function atender({ chatId, messageId, texto, audioId, datos: datosClaude }
         datos = { ...datos, tipo };
       }
     }
-    if (!(iaDisponible() && !previo && !accion)) anotar(chatId, 'user', texto);
+    anotar(chatId, 'user', texto);
     const proceso = PROCESOS[tipo];
     if (!proceso && iaDisponible()) {
       const respuesta = await charlar(chatId);
